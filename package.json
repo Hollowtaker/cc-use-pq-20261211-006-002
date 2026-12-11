@@ -10,6 +10,7 @@
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "acceptance": "npm run build && node dist/tests/acceptance.js",
+    "coverage-demo": "npm run build && node dist/src/cli/main.js coverage-demo",
     "start": "node dist/src/cli/main.js"
   },
   "devDependencies": {

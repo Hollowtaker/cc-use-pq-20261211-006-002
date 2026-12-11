@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { encodeTelemetryArchive, encodeTelemetryFrame } from "../capsule/envelope.js";
 import { CapsuleTranscoder } from "../capsule/transcoder.js";
 import { CartridgeJournalStore } from "../cartridge/journalStore.js";
+import { runMillionCoverageDemo } from "../coverage/coverageDemo.js";
 import {
   buildSyntheticSealedPassRecords, craftUnaryOverflowBombFrame, runDeterministicFuzzCampaign,
 } from "../fuzz/adversarialMutator.js";
@@ -127,6 +128,48 @@ export function runCli(argv: readonly string[]): number {
     const summary = runDeterministicFuzzCampaign({ seed, iterations });
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     return summary.uncaughtExceptions === 0 && summary.sentinelRecoveries === iterations ? 0 : 1;
+  }
+  if (subcommand === "coverage-demo") {
+    const outcome = runMillionCoverageDemo(readFlag(argv, "--work-dir"));
+    process.stdout.write(`${JSON.stringify(outcome, null, 2)}\n`);
+    return outcome.ok ? 0 : 1;
+  }
+  if (subcommand === "coverage-audit") {
+    const storeDir = readFlag(argv, "--store");
+    if (!storeDir) {
+      process.stderr.write("用法: coverage-audit --store <目录> [--rig <机组号>] [--pass <趟次号>]\n");
+      return 2;
+    }
+    const store = CartridgeJournalStore.openOrRecover(storeDir);
+    const rigRaw = readFlag(argv, "--rig");
+    const passRaw = readFlag(argv, "--pass");
+    if (rigRaw !== undefined && passRaw !== undefined) {
+      const report = store.getCoverageReport(Number(rigRaw), Number(passRaw));
+      process.stdout.write(`${JSON.stringify({ rigId: Number(rigRaw), passId: Number(passRaw), coverage: report }, null, 2)}\n`);
+    } else {
+      const report = store.auditCurrentState();
+      process.stdout.write(`${JSON.stringify({
+        passes: report.passes.map((p) => ({
+          rigId: p.rigId, passId: p.passId, status: p.status, statusReasons: p.statusReasons,
+          missingSequences: p.missingSequences, coverage: p.coverage, sealCommitment: p.sealCommitment,
+        })),
+        coverageBlockedMassKg: report.coverageBlockedMassKg,
+      }, null, 2)}\n`);
+    }
+    return 0;
+  }
+  if (subcommand === "coverage-verify") {
+    const storeDir = readFlag(argv, "--store");
+    const certificateId = readFlag(argv, "--cert");
+    if (!storeDir || !certificateId) {
+      process.stderr.write("用法: coverage-verify --store <目录> --cert <凭据号>\n");
+      return 2;
+    }
+    const store = CartridgeJournalStore.openOrRecover(storeDir);
+    const historical = store.verifyReleaseCertificate(certificateId);
+    const current = store.assessCertificateForCurrentRelease(certificateId);
+    process.stdout.write(`${JSON.stringify({ historical, current }, null, 2)}\n`);
+    return historical.valid ? 0 : 1;
   }
   process.stderr.write(`未知子命令: ${subcommand}\n`);
   return 2;

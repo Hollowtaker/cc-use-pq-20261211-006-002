@@ -6,6 +6,7 @@ import { encodeTelemetryArchive, encodeTelemetryFrame } from "../src/capsule/env
 import { scanChunkedBuffers, scanTelemetryBuffer } from "../src/capsule/streamScanner.js";
 import { CapsuleTranscoder } from "../src/capsule/transcoder.js";
 import { CartridgeJournalStore } from "../src/cartridge/journalStore.js";
+import { runMillionCoverageDemo } from "../src/coverage/coverageDemo.js";
 import {
   buildSyntheticSealedPassRecords,
   craftDirtyPaddingFrame,
@@ -127,6 +128,20 @@ function runAcceptance(): void {
     assert.equal(fuzzResult.sentinelRecoveries, 48);
     assert.equal(fuzzResult.chunkEquivalencePasses, 48);
 
+    const coverageOutcome = runMillionCoverageDemo(path.join(workDir, "coverage-million"));
+    assert.equal(coverageOutcome.ok, true);
+    assert.equal(coverageOutcome.scenario.reservedCount, 1_000_000);
+    assert.equal(coverageOutcome.scenario.stopIntervalCount, 16);
+    assert.equal(coverageOutcome.artifacts.handoffBytes <= 8192, true);
+    assert.equal(coverageOutcome.artifacts.detailBytes <= 8192, true);
+    assert.equal(coverageOutcome.firstCard.status, "SEALED_RELEASED");
+    assert.equal(coverageOutcome.firstCard.confirmedStopRanges, 16);
+    assert.equal(coverageOutcome.firstCard.pendingGapRanges, 0);
+    assert.equal(coverageOutcome.secondCardDispute.status, "COVERAGE_DISPUTE");
+    assert.equal(coverageOutcome.secondCardDispute.historicalValidAfterDispute, true);
+    assert.equal(coverageOutcome.secondCardDispute.currentReleasableAfterDispute, false);
+    assert.equal(coverageOutcome.reopened.currentReleasable, false);
+
     process.stdout.write(
       `${JSON.stringify({
         acceptance: "PASSED",
@@ -135,6 +150,18 @@ function runAcceptance(): void {
         isolatedCorruptSpans: finalAudit.corruptSpanTotal,
         verifiedCertificates: [cert1.certificateId, cert2.certificateId],
         fuzzIterations: fuzzResult.iterations,
+        sbr2Coverage: {
+          reservedCount: coverageOutcome.scenario.reservedCount,
+          stopIntervalCount: coverageOutcome.scenario.stopIntervalCount,
+          handoffBytes: coverageOutcome.artifacts.handoffBytes,
+          detailBytes: coverageOutcome.artifacts.detailBytes,
+          firstCardStatus: coverageOutcome.firstCard.status,
+          confirmedStopRanges: coverageOutcome.firstCard.confirmedStopRanges,
+          pendingGapRanges: coverageOutcome.firstCard.pendingGapRanges,
+          disputeCount: coverageOutcome.secondCardDispute.disputeCount,
+          oldCertificateHistoricallyValid: coverageOutcome.secondCardDispute.historicalValidAfterDispute,
+          currentReleasableAfterDispute: coverageOutcome.secondCardDispute.currentReleasableAfterDispute,
+        },
       }, null, 2)}\n`,
     );
   } finally {

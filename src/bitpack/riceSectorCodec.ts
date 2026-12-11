@@ -1,10 +1,10 @@
 import { BitReader, BitWriter, selectOptimalRiceK } from "./bitcursor.js";
 import {
   CalibrationAnchorPayload, CodecFaultError, decodeStrictUtf8Tag, encodeStrictUtf8Tag,
-  FLAG_BITPACK_RICE, FLAG_NOTE_TAG, MAX_NOTE_TAG_BYTES, PassSealDigestPayload,
-  ProtocolRevision, RecordKind, SectorCell, SlewSectorSweepPayload,
-  StrideRelocationPayload, TelemetryPayload, TOTAL_SECTORS, TrimCorrectionPayload,
-  V1_UNIT_SCALE, validatePayloadSemantics,
+  FLAG_BITPACK_RICE, FLAG_COVERAGE_BINDING, FLAG_NOTE_TAG, MAX_NOTE_TAG_BYTES, MAX_STOP_INTERVALS,
+  PassSealDigestPayload, ProtocolRevision, RecordKind, SectorCell, SlewSectorSweepPayload,
+  StopSamplingDeclarationPayload, StopSamplingInterval, StrideRelocationPayload, TelemetryPayload,
+  TOTAL_SECTORS, TrimCorrectionPayload, V1_UNIT_SCALE, validatePayloadSemantics,
 } from "../types/contracts.js";
 
 export interface EncodedPayloadEnvelope {
@@ -79,6 +79,9 @@ function encodeV1Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
       return { bytes: buf, flags: 0, declaredLogicalUnits: 1 };
     }
     case RecordKind.PASS_SEAL_DIGEST: {
+      if (payload.adoptedDeclarationSeq !== undefined) {
+        throw new CodecFaultError("PRECISION_LOSS_DOWNGRADE", "v1 定长封签无法携带停采声明覆盖绑定");
+      }
       const buf = Buffer.alloc(27);
       buf.writeUInt32BE(payload.firstSweepSeq, 0);
       buf.writeUInt32BE(payload.lastSweepSeq, 4);
@@ -89,6 +92,22 @@ function encodeV1Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
       buf.writeUInt32BE(payload.activeSectorMaskMid >>> 0, 22);
       buf.writeUInt8(payload.activeSectorMaskHi & 0xff, 26);
       return { bytes: buf, flags: 0, declaredLogicalUnits: 1 };
+    }
+    case RecordKind.STOP_SAMPLING_DECLARATION: {
+      if (payload.noteTag !== undefined || payload.supervisorId !== undefined) {
+        throw new CodecFaultError("PRECISION_LOSS_DOWNGRADE", "v1 协议不支持停采声明的班长标识或 UTF-8 备注标签");
+      }
+      const intervalCount = payload.intervals.length;
+      const buf = Buffer.alloc(5 + intervalCount * 8);
+      buf.writeUInt16BE(payload.declarationVersion, 0);
+      buf.writeUInt8(payload.reasonCode, 2);
+      buf.writeUInt16BE(intervalCount, 3);
+      payload.intervals.forEach((iv, idx) => {
+        const base = 5 + idx * 8;
+        buf.writeUInt32BE(iv.startSeq >>> 0, base);
+        buf.writeUInt32BE(iv.endSeq >>> 0, base + 4);
+      });
+      return { bytes: buf, flags: 0, declaredLogicalUnits: intervalCount };
     }
   }
 }
@@ -145,6 +164,27 @@ function decodeV1Payload(kind: RecordKind, bytes: Uint8Array, declaredUnits: num
         activeSectorMaskLo: view.readUInt32BE(18), activeSectorMaskMid: view.readUInt32BE(22), activeSectorMaskHi: view.readUInt8(26),
       } satisfies PassSealDigestPayload;
       break;
+    case RecordKind.STOP_SAMPLING_DECLARATION: {
+      if (declaredUnits < 1) throw new CodecFaultError("STOP_INTERVAL_INVALID", "v1 停采声明区间数非法", baseOffset);
+      const expectedLength = 5 + declaredUnits * 8;
+      if (bytes.length !== expectedLength) throw new CodecFaultError("PAYLOAD_LENGTH_OUT_OF_RANGE", `v1 停采声明帧长度必须为 ${expectedLength}`, baseOffset);
+      const intervals: StopSamplingInterval[] = [];
+      let prevEnd = 0;
+      for (let idx = 0; idx < declaredUnits; idx += 1) {
+        const base = 5 + idx * 8;
+        const startSeq = view.readUInt32BE(base);
+        const endSeq = view.readUInt32BE(base + 4);
+        if (endSeq < startSeq || startSeq <= prevEnd) {
+          throw new CodecFaultError("STOP_INTERVAL_INVALID", `v1 停采区间非法或重叠: [${startSeq}, ${endSeq}]`, baseOffset);
+        }
+        prevEnd = endSeq;
+        intervals.push({ startSeq, endSeq });
+      }
+      res = {
+        kind, declarationVersion: view.readUInt16BE(0), reasonCode: view.readUInt8(2), intervals,
+      } satisfies StopSamplingDeclarationPayload;
+      break;
+    }
   }
   validatePayloadSemantics(res, recordSeq, baseOffset);
   return res;
@@ -229,9 +269,31 @@ function encodeV2Payload(payload: TelemetryPayload): EncodedPayloadEnvelope {
       writer.writeBits(payload.activeSectorMaskLo >>> 0, 32);
       writer.writeBits(payload.activeSectorMaskMid >>> 0, 32);
       writer.writeBits(payload.activeSectorMaskHi & 0xff, 8);
+      if (payload.adoptedDeclarationSeq !== undefined) writer.writeBits(payload.adoptedDeclarationSeq, 31);
       break;
+    case RecordKind.STOP_SAMPLING_DECLARATION: {
+      declaredLogicalUnits = payload.intervals.length;
+      writer.writeBits(payload.declarationVersion, 16);
+      writer.writeBits(payload.reasonCode, 4);
+      for (const interval of payload.intervals) {
+        writer.writeBits(interval.startSeq, 31);
+        writer.writeBits(interval.endSeq, 31);
+      }
+      if (payload.supervisorId !== undefined) {
+        const supervisorBytes = encodeStrictUtf8Tag(payload.supervisorId);
+        writer.writeBit(1);
+        writer.writeBits(supervisorBytes.length, 7);
+        writer.writeAlignedBytes(supervisorBytes);
+      } else {
+        writer.writeBit(0);
+      }
+      break;
+    }
   }
-  const flags = appendOptionalNoteTag(writer, payload.noteTag);
+  let flags = appendOptionalNoteTag(writer, payload.noteTag);
+  if (payload.kind === RecordKind.PASS_SEAL_DIGEST && payload.adoptedDeclarationSeq !== undefined) {
+    flags |= FLAG_COVERAGE_BINDING;
+  }
   return { bytes: writer.toBuffer(), flags, declaredLogicalUnits };
 }
 
@@ -294,14 +356,51 @@ function decodeV2Payload(kind: RecordKind, flags: number, bytes: Uint8Array, dec
         deltaSettleUm: reader.readSignedRice(12), reasonCode: reader.readBits(4),
       });
       break;
-    case RecordKind.PASS_SEAL_DIGEST:
+    case RecordKind.PASS_SEAL_DIGEST: {
       if (declaredUnits !== 1) throw new CodecFaultError("DECLARED_UNITS_MISMATCH", "v2 封签帧逻辑单元必须为 1", baseOffset);
-      payload = withNote({
+      const sealBase = {
         kind, firstSweepSeq: reader.readBits(31), lastSweepSeq: reader.readBits(31), expectedSweepCount: reader.readBits(14),
         expectedCalibratedMassKg: reader.readBits(32), expectedPeakTorqueNm: reader.readBits(23),
         activeSectorMaskLo: reader.readBits(32), activeSectorMaskMid: reader.readBits(32), activeSectorMaskHi: reader.readBits(8),
-      });
+      };
+      const adoptedDeclarationSeq = (flags & FLAG_COVERAGE_BINDING) !== 0 ? reader.readBits(31) : undefined;
+      payload = withNote(adoptedDeclarationSeq !== undefined ? { ...sealBase, adoptedDeclarationSeq } : sealBase);
       break;
+    }
+    case RecordKind.STOP_SAMPLING_DECLARATION: {
+      if (declaredUnits < 1 || declaredUnits > MAX_STOP_INTERVALS) {
+        throw new CodecFaultError("STOP_INTERVAL_INVALID", `v2 停采声明区间数越界: ${declaredUnits}`, baseOffset);
+      }
+      const declarationVersion = reader.readBits(16);
+      const reasonCode = reader.readBits(4);
+      const intervals: StopSamplingInterval[] = [];
+      let prevEnd = 0;
+      for (let i = 0; i < declaredUnits; i += 1) {
+        const startSeq = reader.readBits(31);
+        const endSeq = reader.readBits(31);
+        if (endSeq < startSeq || startSeq <= prevEnd) {
+          throw new CodecFaultError("STOP_INTERVAL_INVALID", `v2 停采区间非法或重叠: [${startSeq}, ${endSeq}]`, baseOffset, reader.bitOffset);
+        }
+        prevEnd = endSeq;
+        intervals.push({ startSeq, endSeq });
+      }
+      let supervisorId: string | undefined;
+      const hasSupervisor = reader.readBit();
+      if (hasSupervisor === 1) {
+        const supervisorLen = reader.readBits(7);
+        if (supervisorLen < 1 || supervisorLen > MAX_NOTE_TAG_BYTES) {
+          throw new CodecFaultError("INVALID_UTF8_NOTE_TAG", `班长标识长度越界: ${supervisorLen}`, baseOffset);
+        }
+        supervisorId = decodeStrictUtf8Tag(reader.readAlignedBytes(supervisorLen), baseOffset);
+      }
+      const noteTag = readOptionalNoteTag(reader, flags, baseOffset);
+      payload = {
+        kind, declarationVersion, reasonCode, intervals,
+        ...(supervisorId !== undefined ? { supervisorId } : {}),
+        ...(noteTag !== undefined ? { noteTag } : {}),
+      } satisfies StopSamplingDeclarationPayload;
+      break;
+    }
   }
   reader.verifyFullyConsumed();
   validatePayloadSemantics(payload, recordSeq, baseOffset);

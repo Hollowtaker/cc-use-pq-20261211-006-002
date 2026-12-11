@@ -1,7 +1,7 @@
 import { decodeRecordPayload, encodeRecordPayload } from "../bitpack/riceSectorCodec.js";
 import {
   CodecFaultError, crc16Modbus, crc32Ieee, DecodedTelemetryFrame, HEADER_BYTE_LENGTH,
-  KNOWN_FLAGS_MASK, MAGIC_SBR1, MAGIC_SBR2, MAX_PAYLOAD_BYTES, ProtocolRevision,
+  KNOWN_FLAGS_MASK, MAGIC_SBR1, MAGIC_SBR2, MAX_PAYLOAD_BYTES, MAX_STOP_INTERVALS, ProtocolRevision,
   RecordKind, sha256Hex, TelemetryPayload, TelemetryRecordInput, TOTAL_SECTORS, TRAILER_BYTE_LENGTH,
 } from "../types/contracts.js";
 
@@ -13,7 +13,7 @@ export interface ParsedFrameHeader {
 }
 
 const isKnownRecordKind = (rawKind: number): rawKind is RecordKind =>
-  rawKind >= RecordKind.CALIBRATION_ANCHOR && rawKind <= RecordKind.PASS_SEAL_DIGEST;
+  rawKind >= RecordKind.CALIBRATION_ANCHOR && rawKind <= RecordKind.STOP_SAMPLING_DECLARATION;
 
 export function computeSemanticDigest(
   rigId: number, passId: number, recordSeq: number, payload: TelemetryPayload, includeNoteTag = false,
@@ -49,6 +49,14 @@ export function computeSemanticDigest(
         expectedSweepCount: payload.expectedSweepCount, expectedCalibratedMassKg: payload.expectedCalibratedMassKg,
         expectedPeakTorqueNm: payload.expectedPeakTorqueNm, activeSectorMaskLo: payload.activeSectorMaskLo >>> 0,
         activeSectorMaskMid: payload.activeSectorMaskMid >>> 0, activeSectorMaskHi: payload.activeSectorMaskHi & 0xff,
+        ...(payload.adoptedDeclarationSeq !== undefined ? { adoptedDeclarationSeq: payload.adoptedDeclarationSeq } : {}),
+      });
+      break;
+    case RecordKind.STOP_SAMPLING_DECLARATION:
+      Object.assign(base, {
+        declarationVersion: payload.declarationVersion, reasonCode: payload.reasonCode,
+        intervals: payload.intervals.map((iv) => [iv.startSeq, iv.endSeq]),
+        ...(payload.supervisorId !== undefined ? { supervisorId: payload.supervisorId } : {}),
       });
       break;
   }
@@ -102,7 +110,11 @@ export function parseFrameHeader(buf: Uint8Array, offset = 0, streamBaseOffset =
   const rigId = view.readUInt16BE(8), passId = view.readUInt16BE(10), recordSeq = view.readUInt32BE(12);
   if (rigId === 0 || passId === 0 || recordSeq === 0 || recordSeq > 0x7fffffff) throw new CodecFaultError("HEADER_IDENTITY_INVALID", "机组、趟次或序号非法", absOffset);
   const declaredLogicalUnits = view.readUInt16BE(16);
-  const maxUnits = rawKind === RecordKind.SLEW_SECTOR_SWEEP ? TOTAL_SECTORS : 1;
+  const maxUnits = rawKind === RecordKind.SLEW_SECTOR_SWEEP
+    ? TOTAL_SECTORS
+    : rawKind === RecordKind.STOP_SAMPLING_DECLARATION
+      ? MAX_STOP_INTERVALS
+      : 1;
   if (declaredLogicalUnits < 1 || declaredLogicalUnits > maxUnits) throw new CodecFaultError("DECLARED_UNITS_OUT_OF_RANGE", "声明逻辑单元越界", absOffset);
   const payloadByteLength = view.readUInt16BE(18);
   if (payloadByteLength < 1 || payloadByteLength > MAX_PAYLOAD_BYTES) throw new CodecFaultError("PAYLOAD_LENGTH_OUT_OF_RANGE", "声明载荷长度越界", absOffset);

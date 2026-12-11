@@ -1,7 +1,8 @@
 import { StreamScanResult } from "../capsule/streamScanner.js";
 import {
   CalibrationAnchorPayload, CorruptSpan, DecodedTelemetryFrame, PassSealDigestPayload,
-  ProtocolRevision, RecordKind, SlewSectorSweepPayload, TrimCorrectionPayload,
+  ProtocolRevision, RecordKind, SlewSectorSweepPayload, StopSamplingDeclarationPayload,
+  TrimCorrectionPayload,
 } from "../types/contracts.js";
 
 export type FrameDisposition = "PRIMARY_ACCEPTED" | "EXACT_BYTE_REPLAY" | "CROSS_REVISION_EQUIVALENT" | "SEQUENCE_PAYLOAD_CONFLICT";
@@ -26,6 +27,13 @@ export interface StoredTrimRecord {
   readonly recordSeq: number; readonly payload: TrimCorrectionPayload;
 }
 
+export interface StoredStopDeclaration {
+  readonly recordSeq: number;
+  readonly payload: StopSamplingDeclarationPayload;
+  readonly cartridgeId: string;
+  readonly frame: DecodedTelemetryFrame;
+}
+
 export interface StoredCorruptExposure {
   readonly cartridgeId: string; readonly span: CorruptSpan;
   readonly precedingSeq: number | undefined; readonly followingSeq: number | undefined;
@@ -40,6 +48,7 @@ export interface PassLedgerState {
   readonly rigId: number; readonly passId: number; strideIndex: number; quarantinedConflict: boolean;
   readonly conflictSeqs: Set<number>; readonly acceptedSeqs: Map<number, DecodedTelemetryFrame>;
   readonly sweeps: Map<number, StoredSweepRecord>; readonly trims: StoredTrimRecord[];
+  readonly declarations: StoredStopDeclaration[];
   sealFrame: { readonly recordSeq: number; readonly payload: PassSealDigestPayload } | undefined;
   readonly anomalies: PassAnomalyRecord[]; readonly corruptExposures: StoredCorruptExposure[];
 }
@@ -62,12 +71,16 @@ export class BenchKinematicsLedger {
   private readonly strideSnapshots = new Map<string, StrideCoordinateSnapshot>();
   private readonly passes = new Map<string, PassLedgerState>();
   private readonly allCorruptSpans: Array<{ readonly cartridgeId: string; readonly span: CorruptSpan }> = [];
+  private readonly cartridgeIngestOrder = new Map<string, number>();
 
   private exactReplayTotal = 0;
   private crossRevisionEquivalentTotal = 0;
   private conflictTotal = 0;
 
   public ingestScanResult(cartridgeId: string, scan: StreamScanResult): IngestCartridgeSummary {
+    if (!this.cartridgeIngestOrder.has(cartridgeId)) {
+      this.cartridgeIngestOrder.set(cartridgeId, this.cartridgeIngestOrder.size + 1);
+    }
     let acceptedPrimaryCount = 0, exactReplayCount = 0, crossRevisionEquivalentCount = 0, conflictCount = 0;
     for (const span of scan.corruptSpans) this.allCorruptSpans.push({ cartridgeId, span });
     for (const frame of scan.frames) {
@@ -98,6 +111,7 @@ export class BenchKinematicsLedger {
     return this.occurrencesByRecord.get(recordKey(rigId, passId, recordSeq)) ?? [];
   }
   public getAllCorruptSpans(): ReadonlyArray<{ readonly cartridgeId: string; readonly span: CorruptSpan }> { return this.allCorruptSpans; }
+  public getCartridgeIngestOrder(cartridgeId: string): number | undefined { return this.cartridgeIngestOrder.get(cartridgeId); }
   public getDeduplicationCounters(): { readonly exactReplayTotal: number; readonly crossRevisionEquivalentTotal: number; readonly conflictTotal: number } {
     return { exactReplayTotal: this.exactReplayTotal, crossRevisionEquivalentTotal: this.crossRevisionEquivalentTotal, conflictTotal: this.conflictTotal };
   }
@@ -135,7 +149,8 @@ export class BenchKinematicsLedger {
     const created: PassLedgerState = {
       rigId, passId, strideIndex: this.ensureRigDefaultStride(rigId).strideIndex, quarantinedConflict: false,
       conflictSeqs: new Set<number>(), acceptedSeqs: new Map<number, DecodedTelemetryFrame>(),
-      sweeps: new Map<number, StoredSweepRecord>(), trims: [], sealFrame: undefined, anomalies: [], corruptExposures: [],
+      sweeps: new Map<number, StoredSweepRecord>(), trims: [], declarations: [], sealFrame: undefined,
+      anomalies: [], corruptExposures: [],
     };
     this.passes.set(key, created);
     return created;
@@ -186,6 +201,9 @@ export class BenchKinematicsLedger {
           return;
         }
         pass.sealFrame = { recordSeq: frame.recordSeq, payload };
+        return;
+      case RecordKind.STOP_SAMPLING_DECLARATION:
+        pass.declarations.push({ recordSeq: frame.recordSeq, payload, cartridgeId, frame });
         return;
     }
   }

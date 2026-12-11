@@ -16,7 +16,13 @@ export const MAX_UNARY_QUOTIENT = 96;
 export const MAX_NOTE_TAG_BYTES = 64;
 export const FLAG_BITPACK_RICE = 0x01;
 export const FLAG_NOTE_TAG = 0x02;
-export const KNOWN_FLAGS_MASK = FLAG_BITPACK_RICE | FLAG_NOTE_TAG;
+/** SBR2 封签帧携带“实际采用停采声明”的绑定扩展块（adoptedDeclarationSeq, 31bit） */
+export const FLAG_COVERAGE_BINDING = 0x04;
+export const KNOWN_FLAGS_MASK = FLAG_BITPACK_RICE | FLAG_NOTE_TAG | FLAG_COVERAGE_BINDING;
+export const MAX_STOP_INTERVALS = 4096;
+/** 停采编解码交接资料与核查详情的离线交付上限（百万序号 / 十六段场景） */
+export const COVERAGE_HANDOFF_LIMIT_BYTES = 8192;
+export const COVERAGE_DETAIL_LIMIT_BYTES = 8192;
 
 export type ProtocolRevision = 1 | 2;
 
@@ -26,6 +32,8 @@ export const enum RecordKind {
   STRIDE_RELOCATION = 3,
   TRIM_CORRECTION = 4,
   PASS_SEAL_DIGEST = 5,
+  /** 班长停采声明：以连续闭区间声明已主动取消的预留排料序号 */
+  STOP_SAMPLING_DECLARATION = 6,
 }
 
 export type CodecFaultCode =
@@ -36,7 +44,9 @@ export type CodecFaultCode =
   | "INNER_BITSTREAM_UNARY_OVERFLOW" | "INNER_BITSTREAM_DIRTY_PADDING" | "INNER_BITSTREAM_TRAILING_BYTES"
   | "INNER_BITSTREAM_RICE_PARAM_OOB" | "INNER_BITSTREAM_SECTOR_OOB" | "INNER_BITSTREAM_RUN_ORDER"
   | "DECLARED_UNITS_MISMATCH" | "PAYLOAD_VALUE_OUT_OF_RANGE" | "INVALID_UTF8_NOTE_TAG"
-  | "PRECISION_LOSS_DOWNGRADE" | "SESSION_MEMORY_BUDGET_EXCEEDED" | "RESYNC_BUDGET_EXCEEDED";
+  | "PRECISION_LOSS_DOWNGRADE" | "SESSION_MEMORY_BUDGET_EXCEEDED" | "RESYNC_BUDGET_EXCEEDED"
+  | "STOP_INTERVAL_INVALID" | "STOP_HANDOFF_INVALID" | "COVERAGE_WINDOW_INVALID"
+  | "COVERAGE_BUDGET_EXCEEDED";
 
 export class CodecFaultError extends Error {
   public readonly faultCode: CodecFaultCode;
@@ -84,12 +94,37 @@ export interface PassSealDigestPayload {
   readonly firstSweepSeq: number; readonly lastSweepSeq: number; readonly expectedSweepCount: number;
   readonly expectedCalibratedMassKg: number; readonly expectedPeakTorqueNm: number;
   readonly activeSectorMaskLo: number; readonly activeSectorMaskMid: number; readonly activeSectorMaskHi: number;
+  /**
+   * 该趟封签实际采用的停采声明帧 recordSeq（SBR2 覆盖绑定扩展）。
+   * 缺省时按“无停采声明的旧卡”处理：仍使用连续封签语义。
+   */
+  readonly adoptedDeclarationSeq?: number;
+  readonly noteTag?: string;
+}
+
+/** 闭区间 [startSeq, endSeq]，两端均为预留排料采样序号 */
+export interface StopSamplingInterval {
+  readonly startSeq: number;
+  readonly endSeq: number;
+}
+
+export interface StopSamplingDeclarationPayload {
+  readonly kind: RecordKind.STOP_SAMPLING_DECLARATION;
+  /** 更正版本号：同一趟次的班长更正范围以更大的版本号整体替换旧声明 */
+  readonly declarationVersion: number;
+  /** 停采原因码 1..15（如空载等待、班长主动取消） */
+  readonly reasonCode: number;
+  /** 规范区间集合：按起点严格递增、互不重叠 */
+  readonly intervals: readonly StopSamplingInterval[];
+  /** 签发班长/复核员标识（短 UTF-8 标签，<=64 字节） */
+  readonly supervisorId?: string;
   readonly noteTag?: string;
 }
 
 export type TelemetryPayload =
   | CalibrationAnchorPayload | SlewSectorSweepPayload
-  | StrideRelocationPayload | TrimCorrectionPayload | PassSealDigestPayload;
+  | StrideRelocationPayload | TrimCorrectionPayload | PassSealDigestPayload
+  | StopSamplingDeclarationPayload;
 
 export interface TelemetryRecordInput {
   readonly revision: ProtocolRevision; readonly rigId: number;
@@ -242,6 +277,34 @@ export function validatePayloadSemantics(payload: TelemetryPayload, recordSeq: n
       assertIntInRange(payload.activeSectorMaskLo, 0, 0xffffffff, "activeSectorMaskLo", byteOffset);
       assertIntInRange(payload.activeSectorMaskMid, 0, 0xffffffff, "activeSectorMaskMid", byteOffset);
       assertIntInRange(payload.activeSectorMaskHi, 0, 0xff, "activeSectorMaskHi", byteOffset);
+      if (payload.adoptedDeclarationSeq !== undefined) {
+        assertIntInRange(payload.adoptedDeclarationSeq, 1, 0x7fffffff, "adoptedDeclarationSeq", byteOffset);
+        if (payload.adoptedDeclarationSeq >= recordSeq) {
+          throw new CodecFaultError("PAYLOAD_VALUE_OUT_OF_RANGE", "封签绑定的停采声明序号必须早于封签帧", byteOffset);
+        }
+      }
       return;
+    case RecordKind.STOP_SAMPLING_DECLARATION: {
+      assertIntInRange(payload.declarationVersion, 1, 65535, "declarationVersion", byteOffset);
+      assertIntInRange(payload.reasonCode, 1, 15, "reasonCode", byteOffset);
+      if (payload.supervisorId !== undefined) encodeStrictUtf8Tag(payload.supervisorId, byteOffset);
+      if (payload.intervals.length < 1 || payload.intervals.length > MAX_STOP_INTERVALS) {
+        throw new CodecFaultError("STOP_INTERVAL_INVALID", `停采区间数量必须介于 1 至 ${MAX_STOP_INTERVALS}`, byteOffset);
+      }
+      let prevEnd = 0;
+      for (const interval of payload.intervals) {
+        if (!Number.isInteger(interval.startSeq) || interval.startSeq < 1 || interval.startSeq > 0x7fffffff) {
+          throw new CodecFaultError("STOP_INTERVAL_INVALID", `停采区间起点非法: ${String(interval.startSeq)}`, byteOffset);
+        }
+        if (!Number.isInteger(interval.endSeq) || interval.endSeq < interval.startSeq || interval.endSeq > 0x7fffffff) {
+          throw new CodecFaultError("STOP_INTERVAL_INVALID", `停采区间终点非法: [${interval.startSeq}, ${String(interval.endSeq)}]`, byteOffset);
+        }
+        if (interval.startSeq <= prevEnd) {
+          throw new CodecFaultError("STOP_INTERVAL_INVALID", `停采区间重叠或未按起点严格排序: [${interval.startSeq}, ${interval.endSeq}]`, byteOffset);
+        }
+        prevEnd = interval.endSeq;
+      }
+      return;
+    }
   }
 }
